@@ -8,8 +8,12 @@ you copy onto Amaara or any other server.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
+import re
+import shlex
 import socket
 import subprocess
 import time
@@ -46,13 +50,124 @@ def run(argv: list[str], timeout: int = 12) -> str:
     return text[:4000] or "(no output)"
 
 
-def shell(command: str, timeout: int = 20) -> tuple[bool, str]:
-    # The main agent already chose this command. It runs here because the console cannot reach the VM.
-    text = command.strip()
+# Paths a command may never read or touch: keys, secrets, credentials, shadow files.
+_DENIED_PATH = re.compile(
+    r"(^|/)(\.ssh|\.aws|\.azure|\.gnupg|\.kube)(/|$)|(^|/)shadow$|(^|/)gshadow$|\.pem$|\.key$|\.p12$|\.pfx$|"
+    r"(^|/)\.env(\.|$)|(^|/)id_(rsa|dsa|ecdsa|ed25519)|key\.json$|credentials|secrets?(\.|/|$)|token$",
+    re.IGNORECASE,
+)
+
+# Read-only commands. The first word, or the first two for docker and systemctl.
+_READS = {
+    "ls", "df", "free", "uptime", "ps", "uname", "hostname", "whoami", "id", "date", "top", "cat", "tail", "head",
+    "grep", "journalctl", "du", "netstat", "ss", "lsof", "nproc", "vmstat", "iostat", "dmesg", "stat", "wc", "find",
+}
+_DOCKER_READS = {"ps", "logs", "stats", "inspect", "images", "top", "port", "version", "info"}
+_SYSTEMCTL_READS = {"status", "is-active", "is-enabled", "list-units", "show"}
+# Writes the sub-agent accepts only from a signed instruction an admin approved.
+_DOCKER_WRITES = {"start", "stop", "restart"}
+_SYSTEMCTL_WRITES = {"start", "stop", "restart", "reload"}
+_FILTERS = {"grep", "head", "tail", "wc", "sort", "uniq", "awk", "cut"}
+_META = re.compile(r"[;&`<>]|\$\(|\|\|")
+
+
+def denied(path: str) -> bool:
+    """True for a path the sub-agent never reads: keys, secrets, env files, shadow files."""
+    return bool(_DENIED_PATH.search((path or "").strip()))
+
+
+def classify(command: str) -> tuple[str, str]:
+    """read, write, or blocked, with a reason. Only single commands, optionally piped into read filters."""
+    text = (command or "").strip()
     if not text:
-        return False, "No command was provided."
+        return "blocked", "empty command"
+    if _META.search(text):
+        return "blocked", "command chaining, substitution or redirection"
     try:
-        completed = subprocess.run(text, shell=True, capture_output=True, text=True, timeout=timeout, check=False)
+        stages = [shlex.split(part) for part in text.split("|")]
+    except ValueError:
+        return "blocked", "unparseable command"
+    if any(not stage for stage in stages):
+        return "blocked", "empty pipe stage"
+    for stage in stages[1:]:
+        if stage[0] not in _FILTERS:
+            return "blocked", f"pipe into {stage[0]}"
+    for stage in stages:
+        for arg in stage[1:]:
+            if denied(arg):
+                return "blocked", "path touches keys or secrets"
+    argv = stages[0]
+    head = argv[0]
+    if head == "sudo":
+        return "blocked", "sudo is not allowed"
+    if head == "docker" and len(argv) > 1:
+        if argv[1] in _DOCKER_READS:
+            return "read", "docker read"
+        if argv[1] in _DOCKER_WRITES:
+            return "write", f"docker {argv[1]}"
+        return "blocked", f"docker {argv[1]} is not allowed"
+    if head == "systemctl" and len(argv) > 1:
+        verb = next((a for a in argv[1:] if not a.startswith("-")), "")
+        if verb in _SYSTEMCTL_READS:
+            return "read", "systemctl read"
+        if verb in _SYSTEMCTL_WRITES:
+            return "write", f"systemctl {verb}"
+        return "blocked", f"systemctl {verb} is not allowed"
+    if head == "find" and any(a in {"-delete", "-exec", "-execdir", "-ok"} for a in argv):
+        return "blocked", "find may only list"
+    if head == "top" and "-b" not in "".join(argv[1:]):
+        return "blocked", "top must run in batch mode"
+    if head in _READS:
+        return "read", "allow-listed read"
+    if head == "powershell" and os.name == "nt" and "Get-" in text and not re.search(r"\b(Set|Remove|Stop|Start|Restart|New)-", text):
+        return "read", "powershell Get- read"
+    return "blocked", f"{head} is not on the allow-list"
+
+
+def host_token(host: str = "") -> str:
+    """The token for this host. Each server has its own, so one leaked token cannot drive another server."""
+    return token()
+
+
+def verify_job(job: dict, secret: str = "") -> bool:
+    """A write needs the console's signature over the instruction, made with this host's token."""
+    signature = str(job.get("signature") or "")
+    if not signature:
+        return False
+    body = {k: job.get(k) for k in ("id", "host", "action", "unit", "command", "approved")}
+    expected = hmac.new((secret or host_token()).encode(), json.dumps(body, sort_keys=True, separators=(",", ":")).encode(), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(signature, expected)
+
+
+def _pipeline(stages: list[list[str]], timeout: int) -> subprocess.CompletedProcess:
+    """Run argv stages connected by pipes, without a shell."""
+    procs: list[subprocess.Popen] = []
+    previous = None
+    for index, argv in enumerate(stages):
+        last = index == len(stages) - 1
+        proc = subprocess.Popen(argv, stdin=previous, stdout=subprocess.PIPE, stderr=subprocess.PIPE if last else subprocess.DEVNULL, text=True)
+        if previous is not None:
+            previous.close()
+        previous = proc.stdout
+        procs.append(proc)
+    out, err = procs[-1].communicate(timeout=timeout)
+    for proc in procs[:-1]:
+        proc.wait(timeout=timeout)
+    return subprocess.CompletedProcess(stages[-1], procs[-1].returncode, out, err)
+
+
+def shell(command: str, timeout: int = 20, allow_write: bool = False) -> tuple[bool, str]:
+    """Run one allow-listed command without a shell. Writes need allow_write, set only for a signed, approved job."""
+    text = command.strip()
+    kind, reason = classify(text)
+    if kind == "blocked":
+        return False, f"Refused: {reason}."
+    if kind == "write" and not allow_write:
+        return False, f"Refused: {reason} is a write and the instruction was not signed and approved."
+    try:
+        completed = _pipeline([shlex.split(part) for part in text.split("|")], timeout)
+    except FileNotFoundError as exc:
+        return False, f"Command not found: {exc.filename}"
     except Exception as exc:
         return False, str(exc)[:500]
     output = (completed.stdout or "") + (("\n" + completed.stderr) if completed.stderr else "")
@@ -153,8 +268,9 @@ def carry_out(job: dict) -> None:
     question = str(job.get("question") or "")
     command = str(job.get("command") or "")
     results: list[dict] = []
+    allow_write = bool(job.get("approved")) and verify_job(job)
     for item in plan(action, unit, question, command):
-        ok, output = shell(item)
+        ok, output = shell(item, allow_write=allow_write)
         results.append({"command": item[:300], "ok": ok, "output": output[:2000]})
     failed = [item for item in results if not item["ok"]]
     detail = "Ran the instruction from the main agent." if results else "No extra command was required. Metrics are attached."
