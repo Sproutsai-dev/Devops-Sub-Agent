@@ -47,3 +47,38 @@ def test_write_needs_signed_approved_job(monkeypatch):
 def test_reads_run_without_shell():
     ok, out = agent.shell("uname")
     assert ok and out
+
+
+def test_self_check_reads_state_health_and_digest(monkeypatch):
+    digest = "sha256:" + "c" * 64
+    image = "sha256:" + "d" * 64
+
+    def fake_run(argv, timeout=12):
+        if argv[:2] == ["docker", "inspect"]:
+            return f"running healthy {image}"
+        if argv[:3] == ["docker", "image", "inspect"]:
+            return f"registry/api@{digest}"
+        return ""
+
+    monkeypatch.setattr(agent, "run", fake_run)
+    assert agent.self_check("api")["ok"] is True
+    assert agent.self_check("api", digest=digest)["digest"] == digest
+    assert agent.self_check("api", digest="sha256:" + "e" * 64)["ok"] is False
+    assert agent.self_check("api", expect="stopped")["ok"] is False
+
+
+def test_self_check_flags_an_exited_container(monkeypatch):
+    monkeypatch.setattr(agent, "run", lambda argv, timeout=12: "exited none sha256:" + "d" * 64 if argv[1] == "inspect" else "")
+    result = agent.self_check("api")
+    assert result["ok"] is False and "expected running" in result["detail"]
+
+
+def test_a_signed_restart_is_followed_by_a_self_check(monkeypatch):
+    sent = {}
+    monkeypatch.setattr(agent, "verify_job", lambda job, secret="": True)
+    monkeypatch.setattr(agent, "shell", lambda item, allow_write=False: (True, "api"))
+    monkeypatch.setattr(agent, "self_check", lambda unit, expect="running", digest="": {"ok": True, "detail": f"{unit} {expect}"})
+    monkeypatch.setattr(agent.time, "sleep", lambda s: None)
+    monkeypatch.setattr(agent, "report", lambda ok, detail, output, commands=None: sent.update(ok=ok, commands=commands))
+    agent.carry_out({"action": "command", "command": "docker restart api", "approved": True})
+    assert sent["commands"][-1]["command"] == "self-check api" and sent["ok"] is True

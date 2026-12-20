@@ -194,6 +194,11 @@ def collect_metrics() -> dict[str, str]:
         ["docker", "stats", "--no-stream", "--format", "{{.Name}}\tcpu={{.CPUPerc}}\tmem={{.MemUsage}}\tmem%={{.MemPerc}}\tnet={{.NetIO}}\tblock={{.BlockIO}}"],
         timeout=15,
     )
+    # The image digest each running container came from, so the main agent can verify a deploy on hosts it cannot SSH to.
+    digests = run(
+        ["sh", "-c", "docker ps --format '{{.Names}} {{.Image}}' | while read n i; do echo \"$n $(docker image inspect --format '{{join .RepoDigests \",\"}}' \"$i\" 2>/dev/null)\"; done"],
+        timeout=15,
+    ) if os.name != "nt" else ""
     return {
         "cpu": cpu,
         "memory": memory,
@@ -201,8 +206,47 @@ def collect_metrics() -> dict[str, str]:
         "load": load,
         "containers": containers,
         "container_stats": container_stats,
+        "container_digests": digests,
         "services": services,
     }
+
+
+_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+
+
+def self_check(unit: str, expect: str = "running", digest: str = "") -> dict:
+    """Read-only check of one container after a change: its state, its health check, and the image digest it runs.
+    ok is False when the state is not what the change should have left, the health check is unhealthy, or the digest
+    differs from the one given."""
+    name = safe_unit(unit)
+    if not name:
+        return {"ok": False, "detail": "no container named", "state": "", "health": "", "digest": ""}
+    out = run(["docker", "inspect", "--format", "{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} {{.Image}}", name])
+    parts = out.split()
+    if len(parts) < 3 or not parts[2].startswith("sha256:"):
+        return {"ok": False, "detail": f"docker inspect {name}: {out[:200]}", "state": "", "health": "", "digest": ""}
+    state, health, image_id = parts[0], parts[1], parts[2]
+    repo_digests = run(["docker", "image", "inspect", "--format", "{{join .RepoDigests \" \"}}", image_id])
+    running_digest = (_DIGEST.findall(repo_digests) or [""])[0]
+    problems = []
+    if expect == "running" and state != "running":
+        problems.append(f"state is {state}, expected running")
+    if expect == "stopped" and state == "running":
+        problems.append("still running, expected stopped")
+    if health == "unhealthy":
+        problems.append("health check is unhealthy")
+    if digest and digest not in _DIGEST.findall(repo_digests):
+        problems.append(f"runs {running_digest[:19] or 'an unknown image'}, expected {digest[:19]}")
+    detail = "; ".join(problems) or f"{name} is {state}, health {health}, image {running_digest[:19] or image_id[:19]}"
+    return {"ok": not problems, "detail": detail, "state": state, "health": health, "digest": running_digest}
+
+
+def _changed_unit(command: str) -> tuple[str, str]:
+    """(unit, expected state) for a docker start/stop/restart command, else ("", "")."""
+    argv = command.split()
+    if len(argv) >= 3 and argv[0] == "docker" and argv[1] in _DOCKER_WRITES:
+        return argv[2], "stopped" if argv[1] == "stop" else "running"
+    return "", ""
 
 
 def mentioned_service(text: str) -> str:
@@ -216,6 +260,8 @@ def mentioned_service(text: str) -> str:
 
 def plan(action: str, unit: str, question: str, command: str) -> list[str]:
     # The sub-agent chooses the reads for a question. An explicit command from the main agent is run as given.
+    if action == "self_check":
+        return []
     if action == "command" and command.strip():
         return [command.strip()[:2000]]
     chosen: list[str] = []
@@ -272,6 +318,15 @@ def carry_out(job: dict) -> None:
     for item in plan(action, unit, question, command):
         ok, output = shell(item, allow_write=allow_write)
         results.append({"command": item[:300], "ok": ok, "output": output[:2000]})
+        changed, expect = _changed_unit(item) if ok and classify(item)[0] == "write" else ("", "")
+        if changed:
+            # Every change is verified right away with reads: state, health check and image digest.
+            time.sleep(3)
+            check = self_check(changed, expect)
+            results.append({"command": f"self-check {changed}", "ok": check["ok"], "output": check["detail"]})
+    if action == "self_check":
+        check = self_check(unit, str(job.get("expect") or "running"), str(job.get("digest") or ""))
+        results.append({"command": f"self-check {safe_unit(unit)}", "ok": check["ok"], "output": check["detail"]})
     failed = [item for item in results if not item["ok"]]
     detail = "Ran the instruction from the main agent." if results else "No extra command was required. Metrics are attached."
     if failed:
