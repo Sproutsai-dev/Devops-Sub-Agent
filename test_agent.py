@@ -82,3 +82,10 @@ def test_a_signed_restart_is_followed_by_a_self_check(monkeypatch):
     monkeypatch.setattr(agent, "report", lambda ok, detail, output, commands=None: sent.update(ok=ok, commands=commands))
     agent.carry_out({"action": "command", "command": "docker restart api", "approved": True})
     assert sent["commands"][-1]["command"] == "self-check api" and sent["ok"] is True
+
+
+def test_log_reads_cover_the_time_asked_for():
+    for question, since in (("why did api fail in the last 5 hours", 300), ("errors last hour", 60), ("errors last two days", 2880), ("last 24-hour logs", 1440), ("last couple of hours", 120), ("why did api fail", 30)):
+        command = next(c for c in agent.plan("investigate", "api", question, "") if c.startswith("docker logs"))
+        assert command == f"docker logs --since {since}m --tail 400 api"
+        assert agent.classify(command)[0] == "read"

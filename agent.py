@@ -171,7 +171,9 @@ def shell(command: str, timeout: int = 20, allow_write: bool = False) -> tuple[b
     except Exception as exc:
         return False, str(exc)[:500]
     output = (completed.stdout or "") + (("\n" + completed.stderr) if completed.stderr else "")
-    output = output.strip()[:4000] or "(no output)"
+    output = output.strip()
+    # Logs are cut at the start: the newest lines are the ones that matter.
+    output = (output[-4000:] if re.match(r"docker logs|journalctl", text) else output[:4000]) or "(no output)"
     return completed.returncode == 0, output
 
 
@@ -258,6 +260,25 @@ def mentioned_service(text: str) -> str:
     return ""
 
 
+COUNT_WORDS = {"a": 1, "an": 1, "one": 1, "two": 2, "couple": 2, "couple of": 2, "three": 3, "few": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10, "twelve": 12, "fifteen": 15, "twenty": 20, "thirty": 30}
+
+
+def log_minutes(question: str) -> int:
+    """The period the question names for logs ("last 5 hours", "2 hours logs", "last two days"), else 30 minutes."""
+    size = {"m": 1, "h": 60, "d": 1440, "w": 10080}
+    unit = r"(months?|mins?|minutes?|hrs?|hours?|days?|weeks?|m|h|d)\b"
+    numbers = r"(\d{1,4}(?:\.\d{1,2})?|" + "|".join(sorted((word for word in COUNT_WORDS if word not in {"a", "an"}), key=len, reverse=True)) + r")[\s-]*"
+    text = question or ""
+    match = re.search(r"\b(?:last|past|previous)\s+(?:an?\s+)?" + numbers + unit, text, re.IGNORECASE)
+    match = match or re.search(r"(?<!every )(?<!each )(?<!after )(?<![\w.-])" + numbers + unit, text, re.IGNORECASE)
+    if match:
+        words, named = match.group(1).lower(), match.group(2).lower()
+        count = COUNT_WORDS[words] if words in COUNT_WORDS else float(words)
+        return 43200 if named.startswith("mo") else max(1, min(43200, round(count * size[named[0]])))
+    match = re.search(r"\b(?:last|past|previous)\s+(hour|day|week|month)\b", text, re.IGNORECASE)
+    return {"hour": 60, "day": 1440, "week": 10080, "month": 43200}[match.group(1).lower()] if match else 30
+
+
 def plan(action: str, unit: str, question: str, command: str) -> list[str]:
     # The sub-agent chooses the reads for a question. An explicit command from the main agent is run as given.
     if action == "self_check":
@@ -270,7 +291,7 @@ def plan(action: str, unit: str, question: str, command: str) -> list[str]:
     if action in {"docker_ps", "health_report", "investigate", "ping"} or question:
         chosen.append("docker ps -a --format '{{.Names}} {{.Status}} {{.Image}}'")
     if service and action in {"service_status", "investigate", "docker_ps"}:
-        chosen.append(f"docker logs --tail 40 {service}")
+        chosen.append(f"docker logs --since {log_minutes(question)}m --tail 400 {service}")
         chosen.append(f"docker stats --no-stream {service}")
     if any(word in text for word in ("disk", "space", "full", "filesystem")):
         chosen.append("df -h")
