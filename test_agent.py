@@ -3,6 +3,9 @@
 import hashlib
 import hmac
 import json
+import time
+
+import pytest
 
 import agent
 
@@ -73,14 +76,15 @@ def test_self_check_flags_an_exited_container(monkeypatch):
     assert result["ok"] is False and "expected running" in result["detail"]
 
 
-def test_a_signed_restart_is_followed_by_a_self_check(monkeypatch):
+def test_a_signed_restart_is_followed_by_a_self_check(monkeypatch, tmp_path):
     sent = {}
     monkeypatch.setattr(agent, "verify_job", lambda job, secret="": True)
     monkeypatch.setattr(agent, "shell", lambda item, allow_write=False: (True, "api"))
     monkeypatch.setattr(agent, "self_check", lambda unit, expect="running", digest="": {"ok": True, "detail": f"{unit} {expect}"})
     monkeypatch.setattr(agent.time, "sleep", lambda s: None)
     monkeypatch.setattr(agent, "report", lambda ok, detail, output, commands=None: sent.update(ok=ok, commands=commands))
-    agent.carry_out({"action": "command", "command": "docker restart api", "approved": True})
+    monkeypatch.setattr(agent, "_LAST_JOB", tmp_path / "last")
+    agent.carry_out({"id": f"edge-{int(time.time() * 1000)}", "action": "command", "command": "docker restart api", "approved": True})
     assert sent["commands"][-1]["command"] == "self-check api" and sent["ok"] is True
 
 
@@ -89,3 +93,43 @@ def test_log_reads_cover_the_time_asked_for():
         command = next(c for c in agent.plan("investigate", "api", question, "") if c.startswith("docker logs"))
         assert command == f"docker logs --since {since}m --tail 400 api"
         assert agent.classify(command)[0] == "read"
+
+
+@pytest.mark.parametrize("command", [
+    "ps aux | awk 'BEGIN{system(\"id\")}'", "ps aux | awk '{print | \"sh\"}'", "ps aux | sort -o /tmp/x", "find / -fprint /tmp/x", "find / -okdir ls",
+    "date -s 2020-01-01", "hostname newname", "dmesg -C", "journalctl --vacuum-size=1M", "ss -K dst 10.0.0.1", "cat /proc/1/environ",
+    "df -h | grep x --file=/etc/shadow", "cat /root/.bash_history",
+])
+def test_a_read_that_changes_something_is_blocked(command):
+    assert agent.classify(command)[0] == "blocked"
+
+
+def test_a_pattern_with_a_bar_is_one_command():
+    assert agent.classify("docker logs --tail 200 api | grep -E 'error|fail'")[0] == "read"
+    assert agent.shell("uname | grep -E 'Linux|Darwin'")[0] is True
+    assert agent.classify("docker ps | grep 'a' | sh")[0] == "blocked"
+
+
+def test_a_signed_change_runs_once_and_only_while_it_is_new(monkeypatch, tmp_path):
+    ran, told = [], []
+    monkeypatch.setattr(agent, "_LAST_JOB", tmp_path / "last")
+    monkeypatch.setattr(agent, "verify_job", lambda job, secret="": True)
+    monkeypatch.setattr(agent, "shell", lambda item, allow_write=False: (ran.append(item), (True, "api"))[1])
+    monkeypatch.setattr(agent, "self_check", lambda unit, expect="running", digest="": {"ok": True, "detail": ""})
+    monkeypatch.setattr(agent.time, "sleep", lambda s: None)
+    monkeypatch.setattr(agent, "report", lambda ok, detail, output, commands=None: told.append((ok, detail)))
+    now = int(time.time() * 1000)
+    job = {"id": f"edge-{now}", "action": "command", "command": "docker restart api", "approved": True}
+    agent.carry_out(job)
+    agent.carry_out(job)
+    assert len(ran) == 1 and told[-1] == (False, "Not run: the instruction was already carried out.")
+    agent.carry_out({**job, "id": f"edge-{now - 3600_000}"})
+    assert len(ran) == 1 and "60 minutes ago" in told[-1][1]
+    agent.carry_out({**job, "id": f"edge-{now + 1}"})
+    assert len(ran) == 2
+
+
+def test_a_command_that_runs_out_of_time_is_stopped():
+    started = time.time()
+    ok, _ = agent.shell("tail -f /dev/null | grep x", timeout=1)
+    assert not ok and time.time() - started < 4

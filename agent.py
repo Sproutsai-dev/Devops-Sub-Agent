@@ -53,6 +53,7 @@ def run(argv: list[str], timeout: int = 12) -> str:
 # Paths a command may never read or touch: keys, secrets, credentials, shadow files.
 _DENIED_PATH = re.compile(
     r"(^|/)(\.ssh|\.aws|\.azure|\.gnupg|\.kube)(/|$)|(^|/)shadow$|(^|/)gshadow$|\.pem$|\.key$|\.p12$|\.pfx$|"
+    r"^/proc/[^/]+/environ|/etc/ssl/private|_history$|(^|/)\.(netrc|pgpass|my\.cnf|git-credentials)$|"
     r"(^|/)\.env(\.|$)|(^|/)id_(rsa|dsa|ecdsa|ed25519)|key\.json$|credentials|secrets?(\.|/|$)|token$",
     re.IGNORECASE,
 )
@@ -68,12 +69,63 @@ _SYSTEMCTL_READS = {"status", "is-active", "is-enabled", "list-units", "show"}
 _DOCKER_WRITES = {"start", "stop", "restart"}
 _SYSTEMCTL_WRITES = {"start", "stop", "restart", "reload"}
 _FILTERS = {"grep", "head", "tail", "wc", "sort", "uniq", "awk", "cut"}
-_META = re.compile(r"[;&`<>]|\$\(|\|\|")
+_META = re.compile(r"[;&`<>]|\$\(")
+# A signed change is carried out once, and only soon after the console signed it.
+JOB_MAX_AGE = 15 * 60
+_LAST_JOB = ROOT / ".last-change"
 
 
 def denied(path: str) -> bool:
     """True for a path the sub-agent never reads: keys, secrets, env files, shadow files."""
-    return bool(_DENIED_PATH.search((path or "").strip()))
+    text = (path or "").strip()
+    return any(_DENIED_PATH.search(part) for part in (text, text.split("=", 1)[-1]))
+
+
+def stages_of(text: str) -> list[list[str]]:
+    """The commands of a pipe as word lists. A | inside quotes, as in grep -E 'error|fail', belongs to the pattern."""
+    parts, start, quote, i = [], 0, "", 0
+    while i < len(text):
+        ch = text[i]
+        if ch == "\\" and quote != "'":
+            i += 1
+        elif quote:
+            quote = "" if ch == quote else quote
+        elif ch in "'\"":
+            quote = ch
+        elif ch == "|":
+            parts.append(text[start:i])
+            start = i + 1
+        i += 1
+    return [shlex.split(part) for part in [*parts, text[start:]]]
+
+
+def _short(args: list[str], letters: str) -> bool:
+    return any(re.match(rf"-[A-Za-z0-9]*[{letters}]", a) for a in args if not a.startswith("--"))
+
+
+def _changes(argv: list[str]) -> str:
+    """Why a command from the read list would write a file, run a program or change a setting, or ""."""
+    head, args = argv[0], argv[1:]
+    plain = [a for a in args if not a.startswith("-")]
+    if head == "sort" and (_short(args, "o") or any(a.startswith(("--output", "--compress-program")) for a in args)):
+        return "sort may not write a file"
+    if head == "uniq" and len([a for a in plain if not a.isdigit()]) > 1:
+        return "uniq may not write a file"
+    if head == "awk" and (re.search(r"system\s*\(|getline|\||>|ENVIRON|@load|@include", " ".join(args)) or any(re.match(r"-[fieEl]|--(file|include|exec|load)", a) for a in args)):
+        return "awk may not run a command"
+    if head == "find" and any(re.fullmatch(r"-(delete|exec|execdir|ok|okdir|fprint\w*|fls)", a) for a in args):
+        return "find may only list"
+    if head == "date" and (any(a.startswith(("-s", "--set")) for a in args) or any(a.isdigit() for a in plain)):
+        return "date may not set the clock"
+    if head == "hostname" and (plain or any(a in {"-F", "--file", "-b", "--boot"} for a in args)):
+        return "hostname may not set the name"
+    if head == "dmesg" and (_short(args, "cCDEn") or any(a.startswith(("--clear", "--read-clear", "--console")) for a in args)):
+        return "dmesg may not clear the log"
+    if head == "journalctl" and any(a.startswith(("--vacuum", "--rotate", "--flush")) for a in args):
+        return "journalctl may not delete logs"
+    if head == "ss" and (_short(args, "K") or "--kill" in args):
+        return "ss may not close connections"
+    return ""
 
 
 def classify(command: str) -> tuple[str, str]:
@@ -84,7 +136,7 @@ def classify(command: str) -> tuple[str, str]:
     if _META.search(text):
         return "blocked", "command chaining, substitution or redirection"
     try:
-        stages = [shlex.split(part) for part in text.split("|")]
+        stages = stages_of(text)
     except ValueError:
         return "blocked", "unparseable command"
     if any(not stage for stage in stages):
@@ -93,6 +145,9 @@ def classify(command: str) -> tuple[str, str]:
         if stage[0] not in _FILTERS:
             return "blocked", f"pipe into {stage[0]}"
     for stage in stages:
+        problem = _changes(stage)
+        if problem:
+            return "blocked", problem
         for arg in stage[1:]:
             if denied(arg):
                 return "blocked", "path touches keys or secrets"
@@ -113,8 +168,6 @@ def classify(command: str) -> tuple[str, str]:
         if verb in _SYSTEMCTL_WRITES:
             return "write", f"systemctl {verb}"
         return "blocked", f"systemctl {verb} is not allowed"
-    if head == "find" and any(a in {"-delete", "-exec", "-execdir", "-ok"} for a in argv):
-        return "blocked", "find may only list"
     if head == "top" and "-b" not in "".join(argv[1:]):
         return "blocked", "top must run in batch mode"
     if head in _READS:
@@ -139,6 +192,33 @@ def verify_job(job: dict, secret: str = "") -> bool:
     return hmac.compare_digest(signature, expected)
 
 
+def fresh(job: dict, now: float | None = None) -> str:
+    """Why a signed change may not run now (too old, or already carried out), or "". The id holds the signing time."""
+    match = re.fullmatch(r"edge-(\d{10,16})", str(job.get("id") or ""))
+    if not match:
+        return "the instruction has no signing time"
+    signed = int(match.group(1))
+    age = (time.time() if now is None else now) - signed / 1000
+    if abs(age) > JOB_MAX_AGE:
+        return f"the instruction was signed {abs(age) / 60:.0f} minutes {'ago' if age > 0 else 'in the future'}, or this server's clock is wrong"
+    try:
+        last = int(_LAST_JOB.read_text(encoding="utf-8").strip() or 0)
+    except FileNotFoundError:
+        last = 0
+    except (OSError, ValueError):
+        return "the record of the last change cannot be read"
+    return "the instruction was already carried out" if signed <= last else ""
+
+
+def remember(job: dict) -> bool:
+    """Record the change before it runs, so the same instruction never runs twice, also after a restart."""
+    try:
+        _LAST_JOB.write_text(str(job.get("id") or "").removeprefix("edge-"), encoding="utf-8")
+        return True
+    except OSError:
+        return False
+
+
 def _pipeline(stages: list[list[str]], timeout: int) -> subprocess.CompletedProcess:
     """Run argv stages connected by pipes, without a shell."""
     procs: list[subprocess.Popen] = []
@@ -150,9 +230,17 @@ def _pipeline(stages: list[list[str]], timeout: int) -> subprocess.CompletedProc
             previous.close()
         previous = proc.stdout
         procs.append(proc)
-    out, err = procs[-1].communicate(timeout=timeout)
-    for proc in procs[:-1]:
-        proc.wait(timeout=timeout)
+    try:
+        out, err = procs[-1].communicate(timeout=timeout)
+        for proc in procs[:-1]:
+            proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        # A command that ran out of time must not stay behind on the server.
+        for proc in procs:
+            proc.kill()
+        for proc in procs:
+            proc.wait()
+        raise
     return subprocess.CompletedProcess(stages[-1], procs[-1].returncode, out, err)
 
 
@@ -165,7 +253,7 @@ def shell(command: str, timeout: int = 20, allow_write: bool = False) -> tuple[b
     if kind == "write" and not allow_write:
         return False, f"Refused: {reason} is a write and the instruction was not signed and approved."
     try:
-        completed = _pipeline([shlex.split(part) for part in text.split("|")], timeout)
+        completed = _pipeline(stages_of(text), timeout)
     except FileNotFoundError as exc:
         return False, f"Command not found: {exc.filename}"
     except Exception as exc:
@@ -336,6 +424,11 @@ def carry_out(job: dict) -> None:
     command = str(job.get("command") or "")
     results: list[dict] = []
     allow_write = bool(job.get("approved")) and verify_job(job)
+    if allow_write:
+        why = fresh(job) or ("" if remember(job) else "the change could not be recorded, so it could run twice")
+        if why:
+            report(False, f"Not run: {why}.", "", [{"command": command[:300], "ok": False, "output": f"Refused: {why}."}])
+            return
     for item in plan(action, unit, question, command):
         ok, output = shell(item, allow_write=allow_write)
         results.append({"command": item[:300], "ok": ok, "output": output[:2000]})
